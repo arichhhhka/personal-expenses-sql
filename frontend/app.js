@@ -3,14 +3,19 @@ const REPORTS_API = "http://localhost:8001";
 
 let editingId = null;
 let expensesCache = {};
+// Независимые номера запросов истории и отчёта.
 const latestRequest = {history: 0, report: 0};
 
 function showMessage(text, isError = false) {
   const el = document.getElementById("message");
   el.textContent = text;
-  el.className = "message " + (isError ? "error" : "ok");
+  if (isError) {
+    el.className = "message error";
+  } else {
+    el.className = "message ok";
+  }
   clearTimeout(showMessage._timer);
-  showMessage._timer = setTimeout(() => {
+  showMessage._timer = setTimeout(function () {
     el.className = "message hidden";
   }, 4000);
 }
@@ -27,29 +32,29 @@ function formatDate(date) {
   return escapeHtml(date.split("-").reverse().join("."));
 }
 
-function formatMoney(val) {
-  // В отчёте рубли приходят строкой. Не теряем копейки при больших итогах.
-  if (typeof val === "string" && /^\d+\.\d{2}$/.test(val)) {
-    const [rubles, kopecks] = val.split(".");
-    return BigInt(rubles).toLocaleString("ru-RU") + "," + kopecks + " ₽";
-  }
-  return Number(val).toLocaleString("ru-RU", {style: "currency", currency: "RUB"});
-}
+// Форматирование сумм в рублях без преобразования денежных строк в Number.
+const moneyFormat = new Intl.NumberFormat("ru-RU", {
+  style: "currency",
+  currency: "RUB"
+});
 
-function reportKopecks(amount) {
-  // При обновлении старый сервис ещё может возвращать JSON-число.
-  const rubles = typeof amount === "number" ? amount.toFixed(2) : amount;
-  return BigInt(rubles.replace(".", ""));
+function formatMoney(amount) {
+  return moneyFormat.format(amount);
 }
 
 function showResult(group, visible) {
-  if (!visible) latestRequest[group]++;
+  // При скрытии результата предыдущий запрос теряет актуальность.
+  if (!visible) {
+    latestRequest[group] += 1;
+  }
   document.getElementById(group + "ResultBox").hidden = !visible;
   document.getElementById(group + "Hide").hidden = !visible;
 }
 
 function refreshHistory() {
-  if (!document.getElementById("historyResultBox").hidden) loadExpenses();
+  if (!document.getElementById("historyResultBox").hidden) {
+    loadExpenses();
+  }
 }
 
 function manualPeriod(group) {
@@ -90,11 +95,19 @@ function filters(group) {
   const from = document.getElementById(group + "From").value;
   const to = document.getElementById(group + "To").value;
   const category = document.getElementById(group + "Category").value;
-  if (from && to && from > to) throw new Error("Дата начала позже даты окончания");
+  if (from && to && from > to) {
+    throw new Error("Дата начала позже даты окончания");
+  }
   const params = new URLSearchParams();
-  if (from) params.set("from_date", from);
-  if (to) params.set("to_date", to);
-  if (category) params.set("category_id", category);
+  if (from) {
+    params.set("from_date", from);
+  }
+  if (to) {
+    params.set("to_date", to);
+  }
+  if (category) {
+    params.set("category_id", category);
+  }
   return params;
 }
 
@@ -110,10 +123,39 @@ async function request(url, method = "GET", body) {
     throw new Error("Не удалось связаться с сервисом");
   }
   if (!response.ok) {
-    const error = await response.json().catch(() => ({}));
-    throw new Error(typeof error.detail === "string" ? error.detail : "Проверьте введённые данные");
+    const error = await response.json().catch(function () {
+      return {};
+    });
+    if (typeof error.detail === "string") {
+      throw new Error(error.detail);
+    }
+    throw new Error("Проверьте введённые данные");
   }
   return response.json();
+}
+
+// Заполнение списка с сохранением ранее выбранной категории.
+function fillCategories(id, categories, placeholder) {
+  const select = document.getElementById(id);
+  const previous = select.value;
+  select.innerHTML = "";
+
+  const first = new Option(placeholder, "");
+  if (id === "expCategory") {
+    first.disabled = true;
+    if (categories.length === 0) {
+      first.textContent = "Сначала создайте категорию";
+    }
+  }
+  select.add(first);
+  select.value = "";
+
+  for (const category of categories) {
+    select.add(new Option(category.name, category.id));
+    if (String(category.id) === previous) {
+      select.value = previous;
+    }
+  }
 }
 
 async function loadCategories() {
@@ -123,49 +165,17 @@ async function loadCategories() {
     const list = document.getElementById("categoriesList");
     list.innerHTML = "";
 
-    const expSelect = document.getElementById("expCategory");
-    const filterSelect = document.getElementById("historyCategory");
-    const prevExp = expSelect.value;
-    const prevFilter = filterSelect.value;
-    const reportSelect = document.getElementById("reportCategory");
-    const prevReport = reportSelect.value;
+    fillCategories("expCategory", data, "Выберите...");
+    fillCategories("historyCategory", data, "Все");
+    fillCategories("reportCategory", data, "Все");
 
-    expSelect.innerHTML = '<option value="" disabled selected>Выберите...</option>';
-    filterSelect.innerHTML = '<option value="">Все</option>';
-
-    if (data.length === 0) {
-      expSelect.innerHTML = '<option value="" disabled selected>Сначала создайте категорию</option>';
-    }
-
-    data.forEach(function (cat) {
+    for (const cat of data) {
       const li = document.createElement("li");
       li.innerHTML =
         "<span>" + escapeHtml(cat.name) + "</span>" +
         '<button class="small secondary" onclick="renameCategory(' + cat.id + ')">Переименовать</button>' +
         '<button class="small danger" onclick="deleteCategory(' + cat.id + ')">Удалить</button>';
       list.appendChild(li);
-
-      const opt1 = document.createElement("option");
-      opt1.value = cat.id;
-      opt1.textContent = cat.name;
-      expSelect.appendChild(opt1);
-
-      const opt2 = document.createElement("option");
-      opt2.value = cat.id;
-      opt2.textContent = cat.name;
-      filterSelect.appendChild(opt2);
-    });
-
-    reportSelect.innerHTML = filterSelect.innerHTML;
-    reportSelect.value = data.some(cat => String(cat.id) === prevReport) ? prevReport : "";
-
-    if (prevExp && data.some(function (c) { return String(c.id) === String(prevExp); })) {
-      expSelect.value = prevExp;
-    }
-    if (
-      (prevFilter && data.some(function (c) { return String(c.id) === String(prevFilter); }))
-    ) {
-      filterSelect.value = prevFilter;
     }
   } catch (err) {
     showMessage(err.message, true);
@@ -191,7 +201,9 @@ async function addCategory() {
 
 async function renameCategory(id) {
   const name = prompt("Новое название категории", document.querySelector(`#expCategory option[value="${id}"]`).textContent);
-  if (name === null) return;
+  if (name === null) {
+    return;
+  }
   if (!name.trim() || name.trim().length > 50) {
     showMessage("Введите название от 1 до 50 символов", true);
     return;
@@ -207,7 +219,9 @@ async function renameCategory(id) {
 }
 
 async function deleteCategory(id) {
-  if (!confirm("Удалить категорию?")) return;
+  if (!confirm("Удалить категорию?")) {
+    return;
+  }
   try {
     await request(MAIN_API + "/categories/" + id, "DELETE");
     showMessage("Категория удалена");
@@ -217,9 +231,19 @@ async function deleteCategory(id) {
   }
 }
 
+// Блокировка формы на время сохранения расхода.
+function setFormDisabled(disabled) {
+  const controls = ["saveButton", "expAmount", "expDate", "expCategory", "expDescription", "cancelButton"];
+  for (const id of controls) {
+    document.getElementById(id).disabled = disabled;
+  }
+}
+
 async function saveExpense() {
   const saveButton = document.getElementById("saveButton");
-  if (saveButton.disabled) return;
+  if (saveButton.disabled) {
+    return;
+  }
   const amount = document.getElementById("expAmount").value;
   const date = document.getElementById("expDate").value;
   const category_id = parseInt(document.getElementById("expCategory").value, 10);
@@ -242,20 +266,22 @@ async function saveExpense() {
     return;
   }
 
-  saveButton.disabled = true;
-  const controls = ["expAmount", "expDate", "expCategory", "expDescription", "cancelButton"];
-  for (const id of controls) document.getElementById(id).disabled = true;
+  setFormDisabled(true);
   try {
-    const url = MAIN_API + "/expenses" + (editingId ? "/" + editingId : "");
-    await request(url, editingId ? "PUT" : "POST", {amount, date, category_id, description});
-    showMessage(editingId ? "Расход обновлён" : "Расход добавлен");
+    const expense = {amount, date, category_id, description};
+    if (editingId === null) {
+      await request(MAIN_API + "/expenses", "POST", expense);
+      showMessage("Расход добавлен");
+    } else {
+      await request(MAIN_API + "/expenses/" + editingId, "PUT", expense);
+      showMessage("Расход обновлён");
+    }
     resetExpense();
     refreshHistory();
   } catch (err) {
     showMessage(err.message, true);
   } finally {
-    for (const id of controls) document.getElementById(id).disabled = false;
-    saveButton.disabled = false;
+    setFormDisabled(false);
   }
 }
 
@@ -269,16 +295,17 @@ function renderExpenses(data) {
     return;
   }
 
-  data.forEach(function (exp) {
+  for (const exp of data) {
     expensesCache[exp.id] = exp;
 
     const card = document.createElement("div");
     card.className = "expense-item";
     card.id = "expense-" + exp.id;
 
-    const descHtml = exp.description
-      ? '<div class="expense-desc">' + escapeHtml(exp.description) + "</div>"
-      : "";
+    let descHtml = "";
+    if (exp.description) {
+      descHtml = '<div class="expense-desc">' + escapeHtml(exp.description) + "</div>";
+    }
 
     card.innerHTML =
       '<div class="expense-main">' +
@@ -297,11 +324,13 @@ function renderExpenses(data) {
       "</div>";
 
     container.appendChild(card);
-  });
+  }
 }
 
 function startEditExpense(id) {
-  if (document.getElementById("saveButton").disabled) return;
+  if (document.getElementById("saveButton").disabled) {
+    return;
+  }
   const exp = expensesCache[id];
   editingId = id;
   document.getElementById("expAmount").value = exp.amount;
@@ -325,23 +354,32 @@ function resetExpense() {
 }
 
 async function loadExpenses() {
-  const requestId = ++latestRequest.history;
+  latestRequest.history += 1;
+  const requestId = latestRequest.history;
   try {
     const data = await request(MAIN_API + "/expenses?" + filters("history"));
-    if (requestId !== latestRequest.history) return;
+    if (requestId !== latestRequest.history) {
+      return;
+    }
     renderExpenses(data);
     showResult("history", true);
   } catch (err) {
-    if (requestId !== latestRequest.history) return;
+    if (requestId !== latestRequest.history) {
+      return;
+    }
     showMessage(err.message, true);
   }
 }
 
 async function deleteExpense(id) {
-  if (!confirm("Удалить расход?")) return;
+  if (!confirm("Удалить расход?")) {
+    return;
+  }
   try {
     await request(MAIN_API + "/expenses/" + id, "DELETE");
-    if (editingId === id) resetExpense();
+    if (editingId === id) {
+      resetExpense();
+    }
     showMessage("Расход удалён");
     refreshHistory();
   } catch (err) {
@@ -350,14 +388,17 @@ async function deleteExpense(id) {
 }
 
 async function loadReport() {
-  const requestId = ++latestRequest.report;
+  latestRequest.report += 1;
+  const requestId = latestRequest.report;
   try {
     const categoryName = document.getElementById("reportCategory").selectedOptions[0].textContent;
     const data = await request(REPORTS_API + "/report?" + filters("report"));
-    if (requestId !== latestRequest.report) return;
+    if (requestId !== latestRequest.report) {
+      return;
+    }
     const box = document.getElementById("reportResult");
-    // Денежные поля отчёта имеют вид "123.45". Доли считаем в целых копейках.
-    const total = reportKopecks(data.total_amount);
+    // Числовое приближение используется только для процентов на диаграмме.
+    const total = Number(data.total_amount);
 
     let periodLabel = "За всё время";
     if (data.from_date && data.to_date) {
@@ -376,11 +417,12 @@ async function loadReport() {
 
     if (data.by_category && data.by_category.length > 0) {
       html += '<div class="report-categories">';
-      data.by_category.forEach(function (item) {
-        const catTotal = reportKopecks(item.total);
-        const share = total > 0n ? (catTotal * 100n + total / 2n) / total : 0n;
-        const tenths = total > 0n ? (catTotal * 1000n + total / 2n) / total : 0n;
-        const barWidth = Number(tenths) / 10;
+      for (const item of data.by_category) {
+        let barWidth = 0;
+        if (total > 0) {
+          barWidth = Number(item.total) / total * 100;
+        }
+        const share = Math.round(barWidth);
 
         html +=
           '<div class="report-cat-card">' +
@@ -395,21 +437,25 @@ async function loadReport() {
               '<div class="progress-fill" style="width: ' + barWidth.toFixed(1) + '%"></div>' +
             "</div>" +
           "</div>";
-      });
+      }
       html += "</div>";
     }
 
     box.innerHTML = html;
     showResult("report", true);
   } catch (err) {
-    if (requestId !== latestRequest.report) return;
+    if (requestId !== latestRequest.report) {
+      return;
+    }
     showMessage(err.message, true);
   }
 }
 
 document.addEventListener("DOMContentLoaded", function () {
   for (const group of ["history", "report"]) {
-    document.getElementById(group + "Category").addEventListener("change", () => showResult(group, false));
+    document.getElementById(group + "Category").addEventListener("change", function () {
+      showResult(group, false);
+    });
   }
   loadCategories();
 });

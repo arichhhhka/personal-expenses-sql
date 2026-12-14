@@ -7,7 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py database.py ./
 
-# Папка data будет создана при запуске и подключена через volume
+# Каталог для подключения тома с базой данных
 RUN mkdir -p /app/data
 
 EXPOSE 8000

@@ -1,27 +1,24 @@
-# Сервис отчётов
-# Порт: 8001
-# Сам базу не трогает — берёт итоги по категориям из основного сервиса по HTTP
+"""Сервис отчётов по личным расходам."""
 
-from typing import Optional, List
 from datetime import date
 from decimal import Decimal
+from typing import List, Optional
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import httpx
 
-# Адрес основного сервиса внутри Docker-сети
-# (имя сервиса из docker-compose.yml)
+# Адрес основного сервиса в сети Docker Compose
 MAIN_SERVICE_URL = "http://main_service:8000"
 
 app = FastAPI(
     title="Сервис отчётов",
-    description="Считает общую сумму и суммы по категориям за период",
+    description="Общая сумма расходов и суммы по категориям за период.",
     version="1.0",
 )
 
-# Разрешаем запросы с фронтенда
+# Настройка междоменных запросов (CORS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -30,32 +27,34 @@ app.add_middleware(
 )
 
 
-# ---------- Модели ответа ----------
-
 class CategorySum(BaseModel):
     category_id: int
     category_name: str
-    total: Decimal
+    total: str
 
 
 class ReportResponse(BaseModel):
     from_date: Optional[date]
     to_date: Optional[date]
-    total_amount: Decimal
+    total_amount: str
     by_category: List[CategorySum]
 
 
-# ЭНДПОИНТ ОТЧЁТА
+def rubles(kopecks):
+    """Сумма в рублях с двумя знаками после десятичной точки."""
+    amount = Decimal(kopecks) / 100
+    return f"{amount:.2f}"
+
 
 @app.get("/report", response_model=ReportResponse)
 def get_report(
     from_date: Optional[date] = Query(None, description="Первый день включительно. Формат ГГГГ-ММ-ДД, например 2026-01-01."),
     to_date: Optional[date] = Query(None, description="Последний день включительно. Формат ГГГГ-ММ-ДД, например 2026-12-31."),
-    category_id: Optional[int] = Query(None, description="Только одна категория"),
+    category_id: Optional[int] = Query(None, description="Фильтр по категории"),
 ):
-    """Запрашивает суммы по категориям. Итоги в рублях передаются десятичными строками."""
+    """Итоги по категориям и общая сумма в рублях в виде десятичных строк."""
 
-    # Собираем параметры запроса к основному сервису
+    # Параметры отбора расходов
     if from_date and to_date and from_date > to_date:
         raise HTTPException(400, "Дата начала позже даты окончания")
     params = {}
@@ -66,7 +65,7 @@ def get_report(
     if category_id is not None:
         params["category_id"] = category_id
 
-    # Делаем HTTP-запрос к основному сервису
+    # Получение сумм по категориям через HTTP
     try:
         with httpx.Client(timeout=10.0) as client:
             response = client.get(f"{MAIN_SERVICE_URL}/expenses/summary", params=params)
@@ -83,27 +82,27 @@ def get_report(
             detail=f"Основной сервис вернул ошибку: {e.response.status_code}"
         )
 
-    # Складываем только итоги групп, без промежуточного преобразования во float.
-    total_kopecks = sum(group["total_kopecks"] for group in groups)
-    groups.sort(key=lambda group: (-group["total_kopecks"], group["category_id"]))
-    by_category = [
-        CategorySum(
+    # Расчёт общего итога в целых копейках.
+    total_kopecks = 0
+    by_category = []
+    for group in groups:
+        total_kopecks += group["total_kopecks"]
+        category = CategorySum(
             category_id=group["category_id"],
             category_name=group["category_name"],
-            total=Decimal(group["total_kopecks"]).scaleb(-2),
+            total=rubles(group["total_kopecks"]),
         )
-        for group in groups
-    ]
+        by_category.append(category)
 
     return ReportResponse(
         from_date=from_date,
         to_date=to_date,
-        total_amount=Decimal(total_kopecks).scaleb(-2),
+        total_amount=rubles(total_kopecks),
         by_category=by_category,
     )
 
 
 @app.get("/health")
 def health():
-    """Простая проверка, что сервис жив"""
+    """Проверка доступности сервиса отчётов."""
     return {"status": "ok"}
