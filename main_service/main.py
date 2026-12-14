@@ -6,7 +6,7 @@ from typing import List, Optional
 import datetime
 from decimal import Decimal
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import event
+from sqlalchemy import event, func
 from database import prepare_database
 
 from fastapi import FastAPI, HTTPException, Query
@@ -54,7 +54,7 @@ class ExpenseDB(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     amount_kopecks = Column(Integer, nullable=False)
-    __table_args__ = (CheckConstraint("amount_kopecks > 0"),)
+    __table_args__ = (CheckConstraint("amount_kopecks > 0"), {"sqlite_autoincrement": True})
     date = Column(Date, nullable=False)             # дата расхода
     description = Column(String(200), default="")   # комментарий
     category_id = Column(Integer, ForeignKey("categories.id"), nullable=False)
@@ -108,6 +108,12 @@ class ExpenseUpdate(BaseModel):
     category_id: Optional[int] = None
 
 
+class CategoryTotal(BaseModel):
+    category_id: int
+    category_name: str
+    total_kopecks: int
+
+
 class ExpenseResponse(BaseModel):
     id: int
     amount: float
@@ -145,8 +151,8 @@ async def validation_error(request, error):
         "name": "Введите название от 1 до 50 символов",
         "date": "Укажите дату расхода",
         "category_id": "Укажите номер категории",
-        "from_date": "Проверьте дату начала периода",
-        "to_date": "Проверьте дату окончания периода",
+        "from_date": "Введите дату начала в формате ГГГГ-ММ-ДД, например 2026-01-01",
+        "to_date": "Введите дату окончания в формате ГГГГ-ММ-ДД, например 2026-12-31",
     }
     return JSONResponse(status_code=422, content={"detail": messages.get(field, "Проверьте параметры запроса")})
 
@@ -226,20 +232,9 @@ def delete_category(category_id: int):
 
 # ЭНДПОИНТЫ ДЛЯ РАСХОДОВ
 
-@app.get("/expenses", response_model=List[ExpenseResponse])
-def get_expenses(
-    from_date: Optional[datetime.date] = Query(None, description="Начало периода"),
-    to_date: Optional[datetime.date] = Query(None, description="Конец периода"),
-    category_id: Optional[int] = Query(None, description="Фильтр по категории"),
-):
-    """
-    Получить расходы.
-    Можно фильтровать по дате (from_date, to_date) и по category_id.
-    """
+def filter_expenses(query, from_date, to_date, category_id):
     if from_date and to_date and from_date > to_date:
         raise HTTPException(400, "Дата начала позже даты окончания")
-    db = SessionLocal()
-    query = db.query(ExpenseDB)
 
     # Фильтр по дате начала
     if from_date is not None:
@@ -252,22 +247,49 @@ def get_expenses(
     # Фильтр по категории
     if category_id is not None:
         query = query.filter(ExpenseDB.category_id == category_id)
+    return query
 
-    expenses = query.order_by(ExpenseDB.date.desc()).all()
 
-    # Собираем ответ с названием категории
-    result = []
-    for exp in expenses:
-        result.append(ExpenseResponse(
-            id=exp.id,
-            amount=exp.amount_kopecks / 100,
-            date=exp.date,
-            description=exp.description or "",
-            category_id=exp.category_id,
-            category_name=exp.category.name if exp.category else "",
-        ))
+@app.get("/expenses/summary", response_model=List[CategoryTotal])
+def get_expense_summary(
+    from_date: Optional[datetime.date] = Query(None, description="Первый день включительно. Формат ГГГГ-ММ-ДД, например 2026-01-01."),
+    to_date: Optional[datetime.date] = Query(None, description="Последний день включительно. Формат ГГГГ-ММ-ДД, например 2026-12-31."),
+    category_id: Optional[int] = Query(None, description="Фильтр по категории"),
+):
+    """Итоги по категориям за период в целых копейках для сервиса отчётов."""
+    with SessionLocal() as db:
+        query = db.query(
+            ExpenseDB.category_id,
+            CategoryDB.name.label("category_name"),
+            func.sum(ExpenseDB.amount_kopecks).label("total_kopecks"),
+        ).join(CategoryDB, ExpenseDB.category_id == CategoryDB.id)
+        query = filter_expenses(query, from_date, to_date, category_id)
+        return query.group_by(ExpenseDB.category_id, CategoryDB.name).all()
 
-    db.close()
+
+@app.get("/expenses", response_model=List[ExpenseResponse])
+def get_expenses(
+    from_date: Optional[datetime.date] = Query(None, description="Первый день включительно. Формат ГГГГ-ММ-ДД, например 2026-01-01."),
+    to_date: Optional[datetime.date] = Query(None, description="Последний день включительно. Формат ГГГГ-ММ-ДД, например 2026-12-31."),
+    category_id: Optional[int] = Query(None, description="Фильтр по категории"),
+):
+    """Получить расходы за период с необязательным фильтром по категории."""
+    with SessionLocal() as db:
+        query = filter_expenses(db.query(ExpenseDB), from_date, to_date, category_id)
+        expenses = query.order_by(ExpenseDB.date.desc()).all()
+
+        # Собираем ответ с названием категории
+        result = []
+        for exp in expenses:
+            result.append(ExpenseResponse(
+                id=exp.id,
+                amount=exp.amount_kopecks / 100,
+                date=exp.date,
+                description=exp.description or "",
+                category_id=exp.category_id,
+                category_name=exp.category.name if exp.category else "",
+            ))
+
     return result
 
 

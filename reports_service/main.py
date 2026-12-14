@@ -1,8 +1,8 @@
 # Сервис отчётов
 # Порт: 8001
-# Сам базу не трогает — берёт данные из основного сервиса по HTTP
+# Сам базу не трогает — берёт итоги по категориям из основного сервиса по HTTP
 
-from typing import Optional, List, Dict
+from typing import Optional, List
 from datetime import date
 from decimal import Decimal
 
@@ -35,13 +35,13 @@ app.add_middleware(
 class CategorySum(BaseModel):
     category_id: int
     category_name: str
-    total: float
+    total: Decimal
 
 
 class ReportResponse(BaseModel):
     from_date: Optional[date]
     to_date: Optional[date]
-    total_amount: float
+    total_amount: Decimal
     by_category: List[CategorySum]
 
 
@@ -49,15 +49,11 @@ class ReportResponse(BaseModel):
 
 @app.get("/report", response_model=ReportResponse)
 def get_report(
-    from_date: Optional[date] = Query(None, description="Начало периода"),
-    to_date: Optional[date] = Query(None, description="Конец периода"),
+    from_date: Optional[date] = Query(None, description="Первый день включительно. Формат ГГГГ-ММ-ДД, например 2026-01-01."),
+    to_date: Optional[date] = Query(None, description="Последний день включительно. Формат ГГГГ-ММ-ДД, например 2026-12-31."),
     category_id: Optional[int] = Query(None, description="Только одна категория"),
 ):
-    """
-    Получает расходы из основного сервиса и считает:
-    - общую сумму
-    - суммы по каждой категории
-    """
+    """Запрашивает суммы по категориям. Итоги в рублях передаются десятичными строками."""
 
     # Собираем параметры запроса к основному сервису
     if from_date and to_date and from_date > to_date:
@@ -73,9 +69,9 @@ def get_report(
     # Делаем HTTP-запрос к основному сервису
     try:
         with httpx.Client(timeout=10.0) as client:
-            response = client.get(f"{MAIN_SERVICE_URL}/expenses", params=params)
+            response = client.get(f"{MAIN_SERVICE_URL}/expenses/summary", params=params)
             response.raise_for_status()
-            expenses = response.json()
+            groups = response.json()
     except httpx.RequestError as e:
         raise HTTPException(
             status_code=503,
@@ -87,43 +83,22 @@ def get_report(
             detail=f"Основной сервис вернул ошибку: {e.response.status_code}"
         )
 
-    # Считаем общую сумму
-    total_kopecks = 0
-    # Словарь: category_id → {name, total}
-    categories: Dict[int, dict] = {}
-
-    for exp in expenses:
-        kopecks = int(Decimal(str(exp["amount"])) * 100)
-        total_kopecks += kopecks
-
-        cat_id = exp["category_id"]
-        cat_name = exp.get("category_name", "Без названия")
-
-        if cat_id not in categories:
-            categories[cat_id] = {
-                "category_id": cat_id,
-                "category_name": cat_name,
-                "kopecks": 0,
-            }
-        categories[cat_id]["kopecks"] += kopecks
-
-    # Превращаем словарь в список
+    # Складываем только итоги групп, без промежуточного преобразования во float.
+    total_kopecks = sum(group["total_kopecks"] for group in groups)
+    groups.sort(key=lambda group: (-group["total_kopecks"], group["category_id"]))
     by_category = [
         CategorySum(
-            category_id=item["category_id"],
-            category_name=item["category_name"],
-            total=item["kopecks"] / 100,
+            category_id=group["category_id"],
+            category_name=group["category_name"],
+            total=Decimal(group["total_kopecks"]).scaleb(-2),
         )
-        for item in categories.values()
+        for group in groups
     ]
-
-    # Сортируем по сумме (от большей к меньшей)
-    by_category.sort(key=lambda x: x.total, reverse=True)
 
     return ReportResponse(
         from_date=from_date,
         to_date=to_date,
-        total_amount=total_kopecks / 100,
+        total_amount=Decimal(total_kopecks).scaleb(-2),
         by_category=by_category,
     )
 

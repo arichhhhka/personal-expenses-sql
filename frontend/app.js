@@ -3,6 +3,7 @@ const REPORTS_API = "http://localhost:8001";
 
 let editingId = null;
 let expensesCache = {};
+const latestRequest = {history: 0, report: 0};
 
 function showMessage(text, isError = false) {
   const el = document.getElementById("message");
@@ -27,10 +28,22 @@ function formatDate(date) {
 }
 
 function formatMoney(val) {
+  // В отчёте рубли приходят строкой. Не теряем копейки при больших итогах.
+  if (typeof val === "string" && /^\d+\.\d{2}$/.test(val)) {
+    const [rubles, kopecks] = val.split(".");
+    return BigInt(rubles).toLocaleString("ru-RU") + "," + kopecks + " ₽";
+  }
   return Number(val).toLocaleString("ru-RU", {style: "currency", currency: "RUB"});
 }
 
+function reportKopecks(amount) {
+  // При обновлении старый сервис ещё может возвращать JSON-число.
+  const rubles = typeof amount === "number" ? amount.toFixed(2) : amount;
+  return BigInt(rubles.replace(".", ""));
+}
+
 function showResult(group, visible) {
+  if (!visible) latestRequest[group]++;
   document.getElementById(group + "ResultBox").hidden = !visible;
   document.getElementById(group + "Hide").hidden = !visible;
 }
@@ -40,10 +53,12 @@ function refreshHistory() {
 }
 
 function manualPeriod(group) {
+  showResult(group, false);
   document.getElementById(group + "Period").value = "custom";
 }
 
 function choosePeriod(group, period) {
+  showResult(group, false);
   const from = document.getElementById(group + "From");
   const to = document.getElementById(group + "To");
   if (period === "custom") {
@@ -203,6 +218,8 @@ async function deleteCategory(id) {
 }
 
 async function saveExpense() {
+  const saveButton = document.getElementById("saveButton");
+  if (saveButton.disabled) return;
   const amount = document.getElementById("expAmount").value;
   const date = document.getElementById("expDate").value;
   const category_id = parseInt(document.getElementById("expCategory").value, 10);
@@ -225,6 +242,9 @@ async function saveExpense() {
     return;
   }
 
+  saveButton.disabled = true;
+  const controls = ["expAmount", "expDate", "expCategory", "expDescription", "cancelButton"];
+  for (const id of controls) document.getElementById(id).disabled = true;
   try {
     const url = MAIN_API + "/expenses" + (editingId ? "/" + editingId : "");
     await request(url, editingId ? "PUT" : "POST", {amount, date, category_id, description});
@@ -233,6 +253,9 @@ async function saveExpense() {
     refreshHistory();
   } catch (err) {
     showMessage(err.message, true);
+  } finally {
+    for (const id of controls) document.getElementById(id).disabled = false;
+    saveButton.disabled = false;
   }
 }
 
@@ -278,6 +301,7 @@ function renderExpenses(data) {
 }
 
 function startEditExpense(id) {
+  if (document.getElementById("saveButton").disabled) return;
   const exp = expensesCache[id];
   editingId = id;
   document.getElementById("expAmount").value = exp.amount;
@@ -301,10 +325,14 @@ function resetExpense() {
 }
 
 async function loadExpenses() {
+  const requestId = ++latestRequest.history;
   try {
+    const data = await request(MAIN_API + "/expenses?" + filters("history"));
+    if (requestId !== latestRequest.history) return;
+    renderExpenses(data);
     showResult("history", true);
-    renderExpenses(await request(MAIN_API + "/expenses?" + filters("history")));
   } catch (err) {
+    if (requestId !== latestRequest.history) return;
     showMessage(err.message, true);
   }
 }
@@ -322,11 +350,14 @@ async function deleteExpense(id) {
 }
 
 async function loadReport() {
+  const requestId = ++latestRequest.report;
   try {
     const categoryName = document.getElementById("reportCategory").selectedOptions[0].textContent;
     const data = await request(REPORTS_API + "/report?" + filters("report"));
+    if (requestId !== latestRequest.report) return;
     const box = document.getElementById("reportResult");
-    const total = Number(data.total_amount || 0);
+    // Денежные поля отчёта имеют вид "123.45". Доли считаем в целых копейках.
+    const total = reportKopecks(data.total_amount);
 
     let periodLabel = "За всё время";
     if (data.from_date && data.to_date) {
@@ -340,22 +371,23 @@ async function loadReport() {
     let html =
       '<div class="report-summary-card">' +
         '<span class="report-summary-label">' + periodLabel + " · " + escapeHtml(categoryName) + "</span>" +
-        '<span class="report-summary-total">' + formatMoney(total) + "</span>" +
+        '<span class="report-summary-total">' + formatMoney(data.total_amount) + "</span>" +
       "</div>";
 
     if (data.by_category && data.by_category.length > 0) {
       html += '<div class="report-categories">';
       data.by_category.forEach(function (item) {
-        const catTotal = Number(item.total || 0);
-        const share = total > 0 ? Math.round((catTotal / total) * 100) : 0;
-        const barWidth = total > 0 ? Math.min(100, (catTotal / total) * 100) : 0;
+        const catTotal = reportKopecks(item.total);
+        const share = total > 0n ? (catTotal * 100n + total / 2n) / total : 0n;
+        const tenths = total > 0n ? (catTotal * 1000n + total / 2n) / total : 0n;
+        const barWidth = Number(tenths) / 10;
 
         html +=
           '<div class="report-cat-card">' +
             '<div class="report-cat-header">' +
               '<span class="report-cat-name">' + escapeHtml(item.category_name) + "</span>" +
               '<span class="report-cat-value">' +
-                formatMoney(catTotal) +
+                formatMoney(item.total) +
                 '<span class="report-cat-share">(' + share + "%)</span>" +
               "</span>" +
             "</div>" +
@@ -370,10 +402,14 @@ async function loadReport() {
     box.innerHTML = html;
     showResult("report", true);
   } catch (err) {
+    if (requestId !== latestRequest.report) return;
     showMessage(err.message, true);
   }
 }
 
 document.addEventListener("DOMContentLoaded", function () {
+  for (const group of ["history", "report"]) {
+    document.getElementById(group + "Category").addEventListener("change", () => showResult(group, false));
+  }
   loadCategories();
 });
