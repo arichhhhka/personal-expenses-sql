@@ -51,7 +51,8 @@ function showResult(group, visible) {
   document.getElementById(group + "Hide").hidden = !visible;
 }
 
-function refreshHistory() {
+function refreshAfterChange() {
+  showResult("report", false);
   if (!document.getElementById("historyResultBox").hidden) {
     loadExpenses();
   }
@@ -210,8 +211,8 @@ async function renameCategory(id) {
   }
   try {
     await request(MAIN_API + "/categories/" + id, "PUT", {name: name.trim()});
+    refreshAfterChange();
     await loadCategories();
-    refreshHistory();
     showMessage("Категория переименована");
   } catch (err) {
     showMessage(err.message, true);
@@ -224,6 +225,7 @@ async function deleteCategory(id) {
   }
   try {
     await request(MAIN_API + "/categories/" + id, "DELETE");
+    showResult("report", false);
     showMessage("Категория удалена");
     loadCategories();
   } catch (err) {
@@ -277,7 +279,7 @@ async function saveExpense() {
       showMessage("Расход обновлён");
     }
     resetExpense();
-    refreshHistory();
+    refreshAfterChange();
   } catch (err) {
     showMessage(err.message, true);
   } finally {
@@ -381,7 +383,7 @@ async function deleteExpense(id) {
       resetExpense();
     }
     showMessage("Расход удалён");
-    refreshHistory();
+    refreshAfterChange();
   } catch (err) {
     showMessage(err.message, true);
   }

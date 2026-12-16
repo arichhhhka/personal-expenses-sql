@@ -10,7 +10,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CheckConstraint, Column, Date, ForeignKey, Integer, String, create_engine, event, func
+from sqlalchemy import (
+    CheckConstraint, Column, Computed, Date, ForeignKey, Index,
+    Integer, String, Text, create_engine, event, func,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
@@ -35,8 +38,12 @@ Base = declarative_base()
 class CategoryDB(Base):
     """Таблица категорий."""
     __tablename__ = "categories"
+    __table_args__ = (
+        CheckConstraint("length(trim(name)) BETWEEN 1 AND 50"),
+        {"sqlite_autoincrement": True},
+    )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     name = Column(String(50), nullable=False, unique=True)
 
     # Отношение «один ко многим» между категориями и расходами.
@@ -48,14 +55,23 @@ class ExpenseDB(Base):
     __tablename__ = "expenses"
     __table_args__ = (
         CheckConstraint("amount_kopecks > 0"),
+        CheckConstraint("description IS NULL OR length(description) <= 200"),
+        Index("idx_expenses_date", "date"),
+        Index("idx_expenses_category_date", "category_id", "date"),
         {"sqlite_autoincrement": True},
     )
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     amount_kopecks = Column(Integer, nullable=False)
     date = Column(Date, nullable=False)
     description = Column(String(200), default="")
     category_id = Column(Integer, ForeignKey("categories.id"), nullable=False)
+
+    # Вычисляемый столбец для отображения суммы в рублях.
+    amount_rubles = Column(Text, Computed(
+        "printf('%d,%02d ₽', amount_kopecks / 100, amount_kopecks % 100)",
+        persisted=False,
+    ))
 
     category = relationship("CategoryDB", back_populates="expenses")
 
@@ -66,19 +82,7 @@ def enable_foreign_keys(connection, record):
     connection.execute("PRAGMA foreign_keys = ON")
 
 
-prepare_database(DATA_DIR / "expenses.db")
-Base.metadata.create_all(bind=engine)
-
-# Вычисляемый столбец для отображения суммы в рублях.
-with engine.begin() as connection:
-    column = connection.exec_driver_sql("""
-        SELECT name FROM pragma_table_xinfo('expenses') WHERE name = 'amount_rubles'
-    """).first()
-    if column is None:
-        connection.exec_driver_sql("""
-            ALTER TABLE expenses ADD COLUMN amount_rubles TEXT GENERATED ALWAYS AS
-            (printf('%d,%02d ₽', amount_kopecks / 100, amount_kopecks % 100)) VIRTUAL
-        """)
+prepare_database(DATA_DIR / "expenses.db", engine, Base.metadata)
 
 
 class CategoryInput(BaseModel):
@@ -115,7 +119,7 @@ class CategoryTotal(BaseModel):
 
 class ExpenseResponse(BaseModel):
     id: int
-    amount: float
+    amount: str
     date: datetime.date
     description: str
     category_id: int
@@ -219,15 +223,21 @@ def delete_category(category_id: int):
 
 # Операции с расходами
 
-def expense_response(expense):
+def rubles(kopecks):
+    """Сумма в рублях с двумя знаками после десятичной точки."""
+    amount = Decimal(kopecks) / 100
+    return f"{amount:.2f}"
+
+
+def expense_response(expense, category_name):
     """Данные расхода для отображения в приложении."""
     return ExpenseResponse(
         id=expense.id,
-        amount=expense.amount_kopecks / 100,
+        amount=rubles(expense.amount_kopecks),
         date=expense.date,
         description=expense.description or "",
         category_id=expense.category_id,
-        category_name=expense.category.name,
+        category_name=category_name,
     )
 
 
@@ -274,12 +284,15 @@ def get_expenses(
 ):
     """История расходов за период с фильтром по категории."""
     with SessionLocal() as db:
-        query = filter_expenses(db.query(ExpenseDB), from_date, to_date, category_id)
+        query = db.query(ExpenseDB, CategoryDB.name).join(
+            CategoryDB, ExpenseDB.category_id == CategoryDB.id
+        )
+        query = filter_expenses(query, from_date, to_date, category_id)
         expenses = query.order_by(ExpenseDB.date.desc()).all()
 
         result = []
-        for expense in expenses:
-            result.append(expense_response(expense))
+        for expense, category_name in expenses:
+            result.append(expense_response(expense, category_name))
         return result
 
 
@@ -301,7 +314,7 @@ def create_expense(expense: ExpenseCreate):
         db.commit()
         db.refresh(new_exp)
 
-        return expense_response(new_exp)
+        return expense_response(new_exp, cat.name)
 
 
 @app.put("/expenses/{expense_id}", response_model=ExpenseResponse)
@@ -328,7 +341,7 @@ def update_expense(expense_id: int, expense: ExpenseUpdate):
         db.commit()
         db.refresh(exp)
 
-        return expense_response(exp)
+        return expense_response(exp, exp.category.name)
 
 
 @app.delete("/expenses/{expense_id}")

@@ -5,60 +5,74 @@ from contextlib import closing
 from pathlib import Path
 
 
-def prepare_database(path):
-    """Импорт прежней базы и обновление структуры таблицы расходов."""
+def prepare_database(path, engine, metadata):
+    """Импорт прежней базы и однократное обновление структуры таблиц."""
     source = Path("/previous/expenses.db")
-    with closing(sqlite3.connect(path)) as db:
-        # Копирование прежней базы только в пустой том.
-        version = db.execute("PRAGMA schema_version").fetchone()[0]
-        if source.is_file() and version == 0:
-            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old:
-                old.backup(db)
+    if source.is_file():
+        with closing(sqlite3.connect(path)) as db:
+            if db.execute("PRAGMA schema_version").fetchone()[0] == 0:
+                with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old:
+                    old.backup(db)
 
-        db.execute("PRAGMA foreign_keys = ON")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            update_expenses(db)
+    with engine.begin() as db:
+        # Версия 0 соответствует базе до введения нумерации схемы.
+        db.exec_driver_sql("BEGIN IMMEDIATE")
+        version = db.exec_driver_sql("PRAGMA user_version").scalar()
+        if version != 0:
+            return
+
+        table = db.exec_driver_sql("""
+            SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'expenses'
+        """).first()
+        if table:
+            migrate_tables(db, metadata)
+        else:
+            metadata.create_all(db)
+
+        if db.exec_driver_sql("PRAGMA foreign_key_check").first():
+            raise ValueError("Нарушена связь расхода с категорией")
+        db.exec_driver_sql("PRAGMA user_version = 1")
 
 
-def update_expenses(db):
-    """Перенос расходов с сохранением идентификаторов и сумм."""
-    table = db.execute("""
-        SELECT sql FROM sqlite_master
-        WHERE type = 'table' AND name = 'expenses'
-    """).fetchone()
+def migrate_tables(db, metadata):
+    """Перенос категорий и расходов в таблицы с новыми ограничениями."""
+    db.exec_driver_sql("ALTER TABLE expenses RENAME TO old_expenses")
+    db.exec_driver_sql("ALTER TABLE categories RENAME TO old_categories")
 
-    # При первом запуске таблицы создаются средствами SQLAlchemy.
-    if table is None:
-        return
-
-    schema = table[0].upper()
-    if "AMOUNT_KOPECKS" in schema and "AUTOINCREMENT" in schema:
-        return
-
-    db.execute("""
-        CREATE TABLE converted_expenses (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            amount_kopecks INTEGER NOT NULL CHECK (amount_kopecks > 0),
-            date DATE NOT NULL,
-            description TEXT,
-            category_id INTEGER NOT NULL REFERENCES categories(id)
-        )
+    # Для новой и существующей базы используются одни и те же модели.
+    metadata.create_all(db)
+    db.exec_driver_sql("""
+        INSERT INTO categories (id, name)
+        SELECT id, name FROM old_categories
     """)
 
     # В ранней версии суммы хранились в рублях в столбце amount.
-    if "AMOUNT_KOPECKS" in schema:
-        db.execute("""
-            INSERT INTO converted_expenses
-            SELECT id, amount_kopecks, date, description, category_id FROM expenses
+    column = db.exec_driver_sql("""
+        SELECT name FROM pragma_table_info('old_expenses') WHERE name = 'amount_kopecks'
+    """).first()
+    if column:
+        db.exec_driver_sql("""
+            INSERT INTO expenses (id, amount_kopecks, date, description, category_id)
+            SELECT id, amount_kopecks, date, description, category_id FROM old_expenses
         """)
     else:
-        db.execute("""
-            INSERT INTO converted_expenses
+        db.exec_driver_sql("""
+            INSERT INTO expenses (id, amount_kopecks, date, description, category_id)
             SELECT id, CAST(ROUND(amount * 100) AS INTEGER), date, description, category_id
-            FROM expenses
+            FROM old_expenses
         """)
 
-    db.execute("DROP TABLE expenses")
-    db.execute("ALTER TABLE converted_expenses RENAME TO expenses")
-    db.execute("CREATE INDEX ix_expenses_id ON expenses(id)")
+    # Сохранение последнего выданного номера даже после удаления записи.
+    for table in ("categories", "expenses"):
+        old_number = db.exec_driver_sql(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?", ("old_" + table,)
+        ).scalar()
+        if old_number is not None:
+            db.exec_driver_sql(
+                "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?",
+                (old_number, table),
+            )
+
+    # Сначала удаляется зависимая таблица расходов.
+    db.exec_driver_sql("DROP TABLE old_expenses")
+    db.exec_driver_sql("DROP TABLE old_categories")
