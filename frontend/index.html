@@ -18,7 +18,7 @@
       </p>
       <div class="form-row">
         <input type="text" id="categoryName" maxlength="50" placeholder="Название категории">
-        <button onclick="addCategory()">Добавить</button>
+        <button id="addCategoryButton" onclick="addCategory()">Добавить</button>
       </div>
       <ul id="categoriesList" class="list"></ul>
     </section>
@@ -80,11 +80,24 @@
             <option value="">Все</option>
           </select>
         </label>
+        <label>
+          Комментарий
+          <input id="historyComment" type="search" maxlength="200" placeholder="Часть текста" oninput="showResult('history', false)">
+        </label>
+        <label>
+          Сумма, ₽
+          <input id="historyAmount" type="number" min="0.01" step="0.01" placeholder="Точная сумма" oninput="showResult('history', false)">
+        </label>
       </div>
       <button onclick="loadExpenses()">Показать историю</button>
       <button id="historyHide" hidden class="secondary" onclick="showResult('history', false)">Скрыть</button>
       <div id="historyResultBox" hidden>
         <div id="expensesList" class="expenses-list"></div>
+        <nav id="historyPages" aria-label="Страницы истории" hidden>
+          <button id="previousPage" class="secondary small" onclick="loadExpenses(historyOffset - pageSize)">Назад</button>
+          <span id="pageNumber" aria-live="polite"></span>
+          <button id="nextPage" class="secondary small" onclick="loadExpenses(historyOffset + pageSize)">Далее</button>
+        </nav>
       </div>
     </section>
 
@@ -126,6 +139,7 @@
 
     <div role="status" id="message" class="message hidden"></div>
   </div>
-  <script src="app.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

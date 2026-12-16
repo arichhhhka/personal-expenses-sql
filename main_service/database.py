@@ -18,7 +18,7 @@ def prepare_database(path, engine, metadata):
         # Версия 0 соответствует базе до введения нумерации схемы.
         db.exec_driver_sql("BEGIN IMMEDIATE")
         version = db.exec_driver_sql("PRAGMA user_version").scalar()
-        if version != 0:
+        if version >= 2:
             return
 
         table = db.exec_driver_sql("""
@@ -31,13 +31,17 @@ def prepare_database(path, engine, metadata):
 
         if db.exec_driver_sql("PRAGMA foreign_key_check").first():
             raise ValueError("Нарушена связь расхода с категорией")
-        db.exec_driver_sql("PRAGMA user_version = 1")
+        db.exec_driver_sql("PRAGMA user_version = 2")
 
 
 def migrate_tables(db, metadata):
     """Перенос категорий и расходов в таблицы с новыми ограничениями."""
     db.exec_driver_sql("ALTER TABLE expenses RENAME TO old_expenses")
     db.exec_driver_sql("ALTER TABLE categories RENAME TO old_categories")
+
+    # Имена индексов в SQLite должны быть уникальны в пределах базы.
+    db.exec_driver_sql("DROP INDEX IF EXISTS idx_expenses_date")
+    db.exec_driver_sql("DROP INDEX IF EXISTS idx_expenses_category_date")
 
     # Для новой и существующей базы используются одни и те же модели.
     metadata.create_all(db)
@@ -68,10 +72,15 @@ def migrate_tables(db, metadata):
             "SELECT seq FROM sqlite_sequence WHERE name = ?", ("old_" + table,)
         ).scalar()
         if old_number is not None:
-            db.exec_driver_sql(
+            result = db.exec_driver_sql(
                 "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?",
                 (old_number, table),
             )
+            if result.rowcount == 0:
+                db.exec_driver_sql(
+                    "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                    (table, old_number),
+                )
 
     # Сначала удаляется зависимая таблица расходов.
     db.exec_driver_sql("DROP TABLE old_expenses")

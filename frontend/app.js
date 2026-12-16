@@ -1,6 +1,9 @@
-const MAIN_API = "http://localhost:8000";
-const REPORTS_API = "http://localhost:8001";
-
+const pageSize = 20;
+let historyOffset = 0;
+let historyRequested = false;
+let categoriesRequest = 0;
+let categoryVersions = {};
+let editingVersion = null;
 let editingId = null;
 let expensesCache = {};
 // Независимые номера запросов истории и отчёта.
@@ -46,15 +49,20 @@ function showResult(group, visible) {
   // При скрытии результата предыдущий запрос теряет актуальность.
   if (!visible) {
     latestRequest[group] += 1;
+    if (group === "history") {
+      historyRequested = false;
+    }
   }
   document.getElementById(group + "ResultBox").hidden = !visible;
   document.getElementById(group + "Hide").hidden = !visible;
 }
 
-function refreshAfterChange() {
+function refreshAfterChange(offset = 0) {
   showResult("report", false);
-  if (!document.getElementById("historyResultBox").hidden) {
-    loadExpenses();
+  const reload = historyRequested;
+  showResult("history", false);
+  if (reload) {
+    return loadExpenses(offset);
   }
 }
 
@@ -109,6 +117,15 @@ function filters(group) {
   if (category) {
     params.set("category_id", category);
   }
+  if (group === "history") {
+    const comment = document.getElementById("historyComment").value.trim();
+    const amount = document.getElementById("historyAmount");
+    if (amount.validity.badInput || amount.validity.stepMismatch || amount.validity.rangeUnderflow) {
+      throw new Error("Введите положительную сумму с точностью до копейки");
+    }
+    if (comment) params.set("comment", comment);
+    if (amount.value) params.set("amount", amount.value);
+  }
   return params;
 }
 
@@ -159,9 +176,31 @@ function fillCategories(id, categories, placeholder) {
   }
 }
 
-async function loadCategories() {
+// Уведомления об изменениях справочника между вкладками приложения.
+const categoryChannel = typeof BroadcastChannel === "function"
+  ? new BroadcastChannel("expenses-categories")
+  : null;
+
+async function categoriesChanged() {
+  categoryChannel?.postMessage("changed");
+  await loadCategories();
+}
+
+async function loadCategories(sync = false) {
+  const requestId = ++categoriesRequest;
   try {
     const data = await request(MAIN_API + "/categories");
+    if (requestId !== categoriesRequest) {
+      return;
+    }
+    const changed = data.length !== Object.keys(categoryVersions).length ||
+      data.some(cat => categoryVersions[cat.id] !== cat.version);
+    if (sync && !changed) {
+      return;
+    }
+    const previous = document.getElementById("historyCategory").value;
+    const previousReport = document.getElementById("reportCategory").value;
+    categoryVersions = {};
 
     const list = document.getElementById("categoriesList");
     list.innerHTML = "";
@@ -171,6 +210,7 @@ async function loadCategories() {
     fillCategories("reportCategory", data, "Все");
 
     for (const cat of data) {
+      categoryVersions[cat.id] = cat.version;
       const li = document.createElement("li");
       li.innerHTML =
         "<span>" + escapeHtml(cat.name) + "</span>" +
@@ -178,25 +218,43 @@ async function loadCategories() {
         '<button class="small danger" onclick="deleteCategory(' + cat.id + ')">Удалить</button>';
       list.appendChild(li);
     }
+    if (previous !== document.getElementById("historyCategory").value) {
+      refreshAfterChange();
+    } else if (sync) {
+      refreshAfterChange(historyOffset);
+    }
+    if (previousReport !== document.getElementById("reportCategory").value) {
+      showResult("report", false);
+    }
+    return data;
   } catch (err) {
     showMessage(err.message, true);
   }
 }
 
 async function addCategory() {
+  const button = document.getElementById("addCategoryButton");
+  if (button.disabled) {
+    return;
+  }
   const input = document.getElementById("categoryName");
   const name = input.value.trim();
   if (!name) {
     showMessage("Введите название категории", true);
     return;
   }
+  button.disabled = true;
+  input.disabled = true;
   try {
     await request(MAIN_API + "/categories", "POST", {name});
     input.value = "";
     showMessage("Категория добавлена");
-    loadCategories();
+    await categoriesChanged();
   } catch (err) {
     showMessage(err.message, true);
+  } finally {
+    button.disabled = false;
+    input.disabled = false;
   }
 }
 
@@ -210,9 +268,9 @@ async function renameCategory(id) {
     return;
   }
   try {
-    await request(MAIN_API + "/categories/" + id, "PUT", {name: name.trim()});
+    await request(MAIN_API + "/categories/" + id + "?version=" + categoryVersions[id], "PUT", {name: name.trim()});
     refreshAfterChange();
-    await loadCategories();
+    await categoriesChanged();
     showMessage("Категория переименована");
   } catch (err) {
     showMessage(err.message, true);
@@ -224,10 +282,11 @@ async function deleteCategory(id) {
     return;
   }
   try {
-    await request(MAIN_API + "/categories/" + id, "DELETE");
+    await request(MAIN_API + "/categories/" + id + "?version=" + categoryVersions[id], "DELETE");
     showResult("report", false);
+    showResult("history", false);
     showMessage("Категория удалена");
-    loadCategories();
+    await categoriesChanged();
   } catch (err) {
     showMessage(err.message, true);
   }
@@ -271,11 +330,12 @@ async function saveExpense() {
   setFormDisabled(true);
   try {
     const expense = {amount, date, category_id, description};
+    expense.category_version = categoryVersions[category_id];
     if (editingId === null) {
       await request(MAIN_API + "/expenses", "POST", expense);
       showMessage("Расход добавлен");
     } else {
-      await request(MAIN_API + "/expenses/" + editingId, "PUT", expense);
+      await request(MAIN_API + "/expenses/" + editingId + "?version=" + editingVersion, "PUT", expense);
       showMessage("Расход обновлён");
     }
     resetExpense();
@@ -335,6 +395,7 @@ function startEditExpense(id) {
   }
   const exp = expensesCache[id];
   editingId = id;
+  editingVersion = exp.version;
   document.getElementById("expAmount").value = exp.amount;
   document.getElementById("expDate").value = exp.date;
   document.getElementById("expCategory").value = exp.category_id;
@@ -347,6 +408,7 @@ function startEditExpense(id) {
 
 function resetExpense() {
   editingId = null;
+  editingVersion = null;
   for (const id of ["expAmount", "expDate", "expCategory", "expDescription"]) {
     document.getElementById(id).value = "";
   }
@@ -355,20 +417,34 @@ function resetExpense() {
   document.getElementById("cancelButton").hidden = true;
 }
 
-async function loadExpenses() {
+async function loadExpenses(offset = 0) {
+  historyRequested = true;
   latestRequest.history += 1;
   const requestId = latestRequest.history;
   try {
-    const data = await request(MAIN_API + "/expenses?" + filters("history"));
+    const params = filters("history");
+    // Дополнительная запись определяет наличие следующей страницы.
+    params.set("limit", pageSize + 1);
+    params.set("offset", offset);
+    const data = await request(MAIN_API + "/expenses?" + params);
     if (requestId !== latestRequest.history) {
       return;
     }
-    renderExpenses(data);
+    if (!data.length && offset > 0) {
+      return loadExpenses(Math.max(0, offset - pageSize));
+    }
+    historyOffset = offset;
+    renderExpenses(data.slice(0, pageSize));
+    document.getElementById("historyPages").hidden = !offset && data.length <= pageSize;
+    document.getElementById("previousPage").disabled = offset === 0;
+    document.getElementById("nextPage").disabled = data.length <= pageSize;
+    document.getElementById("pageNumber").textContent = "Страница " + (offset / pageSize + 1);
     showResult("history", true);
   } catch (err) {
     if (requestId !== latestRequest.history) {
       return;
     }
+    showResult("history", false);
     showMessage(err.message, true);
   }
 }
@@ -378,12 +454,12 @@ async function deleteExpense(id) {
     return;
   }
   try {
-    await request(MAIN_API + "/expenses/" + id, "DELETE");
+    await request(MAIN_API + "/expenses/" + id + "?version=" + expensesCache[id].version, "DELETE");
     if (editingId === id) {
       resetExpense();
     }
     showMessage("Расход удалён");
-    refreshAfterChange();
+    await refreshAfterChange(historyOffset);
   } catch (err) {
     showMessage(err.message, true);
   }
@@ -393,10 +469,30 @@ async function loadReport() {
   latestRequest.report += 1;
   const requestId = latestRequest.report;
   try {
-    const categoryName = document.getElementById("reportCategory").selectedOptions[0].textContent;
+    const select = document.getElementById("reportCategory");
+    const categoryId = select.value;
     const data = await request(REPORTS_API + "/report?" + filters("report"));
     if (requestId !== latestRequest.report) {
       return;
+    }
+    let categoryName = "Все";
+    if (categoryId) {
+      const group = data.by_category[0];
+      categoryName = select.selectedOptions[0].textContent;
+      if (!group || group.category_name !== categoryName) {
+        const categories = await loadCategories();
+        if (requestId !== latestRequest.report) {
+          return;
+        }
+        if (!categories) {
+          showResult("report", false);
+          return;
+        }
+        categoryName = select.selectedOptions[0].textContent;
+        if (group && group.category_name !== categoryName) {
+          throw new Error("Категория изменилась. Сформируйте отчёт повторно");
+        }
+      }
     }
     const box = document.getElementById("reportResult");
     // Числовое приближение используется только для процентов на диаграмме.
@@ -449,6 +545,7 @@ async function loadReport() {
     if (requestId !== latestRequest.report) {
       return;
     }
+    showResult("report", false);
     showMessage(err.message, true);
   }
 }
@@ -459,5 +556,13 @@ document.addEventListener("DOMContentLoaded", function () {
       showResult(group, false);
     });
   }
+  if (categoryChannel) {
+    categoryChannel.onmessage = () => loadCategories(true);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      loadCategories(true);
+    }
+  });
   loadCategories();
 });

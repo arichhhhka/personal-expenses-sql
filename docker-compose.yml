@@ -6,12 +6,19 @@ services:
     build: ./main_service
     container_name: expenses-main
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - expenses_data:/app/data
       - ./main_service/data:/previous:ro
     environment:
       - PYTHONUNBUFFERED=1
+      - FRONTEND_ORIGINS=${FRONTEND_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/categories', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     restart: unless-stopped
 
   # Сервис отчётов
@@ -19,11 +26,20 @@ services:
     build: ./reports_service
     container_name: expenses-reports
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     environment:
       - PYTHONUNBUFFERED=1
+      - FRONTEND_ORIGINS=${FRONTEND_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      - MAIN_SERVICE_URL=${MAIN_SERVICE_URL:-http://main_service:8000}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     depends_on:
-      - main_service
+      main_service:
+        condition: service_healthy
     restart: unless-stopped
 
   # Веб-сервер для файлов интерфейса
@@ -31,12 +47,14 @@ services:
     image: nginx:alpine
     container_name: expenses-frontend
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     volumes:
       - ./frontend:/usr/share/nginx/html:ro
     depends_on:
-      - main_service
-      - reports_service
+      main_service:
+        condition: service_healthy
+      reports_service:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

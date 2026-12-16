@@ -373,3 +373,16 @@ button.small {
     justify-content: space-between;
   }
 }
+
+#historyPages:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
